@@ -39,7 +39,8 @@ export function getSupabaseAdmin() {
 
 export async function requireUser(req: Request): Promise<SupabaseUser> {
   const authHeader = req.headers.get('Authorization')
-  if (!authHeader) throw new Error('Missing Authorization header')
+  const token = authHeader?.match(/^Bearer (\S+)$/i)?.[1]
+  if (!token) throw new Error('Missing Authorization header')
 
   const supabase = createClient(requireEnv('SUPABASE_URL'), getSupabaseKey('publishable'), {
     global: {
@@ -53,8 +54,13 @@ export async function requireUser(req: Request): Promise<SupabaseUser> {
     },
   })
 
-  const { data, error } = await supabase.auth.getUser()
+  const { data, error } = await supabase.auth.getUser(token)
   if (error || !data.user) throw new Error('Invalid or expired session')
+
+  const claims = await supabase.auth.getClaims(token)
+  if (claims.error || claims.data?.claims.sub !== data.user.id || claims.data.claims.aal !== 'aal2') {
+    throw new Error('Verify your authenticator before using Plaid')
+  }
 
   return {
     id: data.user.id,

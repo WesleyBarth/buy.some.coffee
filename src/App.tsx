@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Session } from '@supabase/supabase-js'
+import type { Session, SupabaseClient } from '@supabase/supabase-js'
 import {
   Alert,
   AppShell,
@@ -15,7 +15,6 @@ import {
   Panel,
   PanelBody,
   Sidebar,
-  SegmentedControl,
   Inline,
   Stack,
   Text,
@@ -129,6 +128,7 @@ import type {
   TransactionPatch,
   TransactionRole,
 } from './domain/types'
+import { Authenticator } from './components/auth/Authenticator'
 import { isSupabaseConfigured, supabase } from './lib/supabase'
 
 declare global {
@@ -170,9 +170,57 @@ const primaryNavItems = [
 ] as const
 
 function App() {
+  if (!supabase) return <FinanceApp session={null} />
+  return <RemoteApp client={supabase} />
+}
+
+function RemoteApp({ client }: { client: SupabaseClient }) {
+  const [auth, setAuth] = useState<{ session: Session; verified: boolean; error?: string } | null>()
+
+  useEffect(() => {
+    let revision = 0
+    const { data: listener } = client.auth.onAuthStateChange((event, session) => {
+      const current = ++revision
+      if (!session) {
+        setAuth(null)
+        return
+      }
+      // Keep the active view mounted during routine refreshes, but clear it on a new login.
+      if (event !== 'TOKEN_REFRESHED') {
+        setAuth((previous) => previous?.session.access_token === session.access_token ? previous : undefined)
+      }
+      // Supabase holds its session lock while notifying listeners.
+      window.setTimeout(async () => {
+        if (current !== revision) return
+        try {
+          const { data, error } = await client.auth.getClaims(session.access_token)
+          if (current !== revision) return
+          if (error || !data || data.claims.sub !== session.user.id) {
+            throw error ?? new Error('Unable to verify the session. Sign in again.')
+          }
+          setAuth({ session, verified: data.claims.aal === 'aal2' })
+        } catch (error) {
+          if (current !== revision) return
+          setAuth({ session, verified: false, error: error instanceof Error ? error.message : 'Unable to verify the session.' })
+        }
+      }, 0)
+    })
+    return () => {
+      revision++
+      listener.subscription.unsubscribe()
+    }
+  }, [client])
+
+  if (auth === undefined) {
+    return <FullPageState title="Connecting to Supabase" body="Checking the current auth session." />
+  }
+  if (!auth) return <AuthScreen client={client} />
+  if (auth.verified) return <FinanceApp key={auth.session.user.id} session={auth.session} />
+  return <AuthScreen client={client} session={auth.session} sessionError={auth.error} />
+}
+
+function FinanceApp({ session }: { session: Session | null }) {
   const remoteEnabled = isSupabaseConfigured && supabase
-  const [session, setSession] = useState<Session | null>(null)
-  const [authReady, setAuthReady] = useState(!remoteEnabled)
   const [loadingData, setLoadingData] = useState(false)
   const [remoteDataLoaded, setRemoteDataLoaded] = useState(!remoteEnabled)
   const [appError, setAppError] = useState('')
@@ -284,7 +332,6 @@ function App() {
 
   const isRemoteSignedIn = Boolean(remoteEnabled && session)
   const isInitialRemoteDataLoading = isRemoteSignedIn && !remoteDataLoaded
-  const showAuthLoading = useDelayedBoolean(!authReady, 220)
   const showLoadingData = useDelayedBoolean(loadingData || isInitialRemoteDataLoading, 280)
   const accounts = isRemoteSignedIn ? remoteAccounts : localAccounts
   const activeAccounts = accounts.filter((account) => !account.isArchived)
@@ -382,24 +429,6 @@ function App() {
     ],
     [dismissedRecurringCandidateIds, matchRules, persistedMonthlyRecurring, recurringCandidateDrafts, transactions],
   )
-
-  useEffect(() => {
-    if (!remoteEnabled) return
-
-    remoteEnabled.auth.getSession().then(({ data }) => {
-      setSession(data.session)
-      setRemoteDataLoaded(!data.session)
-      setAuthReady(true)
-    })
-
-    const { data: listener } = remoteEnabled.auth.onAuthStateChange((_event, nextSession) => {
-      setSession(nextSession)
-      setRemoteDataLoaded(!nextSession)
-      setAuthReady(true)
-    })
-
-    return () => listener.subscription.unsubscribe()
-  }, [remoteEnabled])
 
   useEffect(() => {
     if (!notice) return
@@ -2014,15 +2043,6 @@ function App() {
     return data.id
   }
 
-  if (!authReady) {
-    if (!showAuthLoading) return null
-    return <FullPageState title="Connecting to Supabase" body="Checking the current auth session." />
-  }
-
-  if (remoteEnabled && !session) {
-    return <AuthScreen setAppError={setAppError} setNotice={setNotice} appError={appError} notice={notice} />
-  }
-
   const sidebar = sidebarCollapsed ? null : (
     <Sidebar
       footer={
@@ -2314,82 +2334,65 @@ function App() {
 }
 
 function AuthScreen({
-  appError,
-  notice,
-  setAppError,
-  setNotice,
+  client,
+  session,
+  sessionError,
 }: {
-  appError: string
-  notice: string
-  setAppError: (message: string) => void
-  setNotice: (message: string) => void
+  client: SupabaseClient
+  session?: Session
+  sessionError?: string
 }) {
-  const [mode, setMode] = useState<'sign-in' | 'sign-up'>('sign-in')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [working, setWorking] = useState(false)
-  const dismissNotice = useCallback(() => setNotice(''), [setNotice])
+  const [error, setError] = useState('')
 
-  async function submit(event: React.FormEvent<HTMLFormElement>) {
+  async function signIn(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!supabase) return
     setWorking(true)
-    setAppError('')
-    setNotice('')
-
-    const result =
-      mode === 'sign-in'
-        ? await supabase.auth.signInWithPassword({ email, password })
-        : await supabase.auth.signUp({ email, password })
-
-    if (result.error) {
-      setAppError(result.error.message)
-    } else if (mode === 'sign-up' && !result.data.session) {
-      setNotice('Check your email to confirm the account, then sign in here.')
+    setError('')
+    try {
+      const result = await client.auth.signInWithPassword({ email, password })
+      if (result.error) setError(result.error.message)
+      else setPassword('')
+    } catch {
+      setError('Unable to connect to Supabase. Try again.')
+    } finally {
+      setWorking(false)
     }
-
-    setWorking(false)
   }
 
   return (
     <AppShell>
       <Panel>
         <PanelBody>
-          <form onSubmit={submit}>
-            <Stack gap="md">
-              <AppBrand subtitle="Supabase-backed finance tracking" />
-              <SegmentedControl
-                label="Authentication mode"
-                onValueChange={(value) => setMode(value as 'sign-in' | 'sign-up')}
-                options={[
-                  { label: 'Sign in', value: 'sign-in' },
-                  { label: 'Sign up', value: 'sign-up' },
-                ]}
-                value={mode}
-              />
-              {appError && <Alert tone="danger">{appError}</Alert>}
-              <Field>
-                <Label>Email</Label>
-                <Input autoComplete="email" onChange={(event) => setEmail(event.target.value)} type="email" value={email} />
-              </Field>
-              <Field>
-                <Label>Password</Label>
-                <Input
-                  autoComplete={mode === 'sign-in' ? 'current-password' : 'new-password'}
-                  minLength={6}
-                  onChange={(event) => setPassword(event.target.value)}
-                  type="password"
-                  value={password}
-                />
-              </Field>
-              <Button disabled={working} type="submit">
-                {working ? 'Working...' : mode === 'sign-in' ? 'Sign in' : 'Create account'}
-              </Button>
-            </Stack>
-          </form>
+          <Stack gap="md">
+            <AppBrand subtitle={session ? 'Two-factor authentication' : 'Supabase-backed finance tracking'} />
+            {sessionError && <Alert tone="danger">{sessionError}</Alert>}
+            {session || sessionError ? (
+              <>
+                {session && !sessionError && <Authenticator client={client} key={session.user.id} />}
+                <Button variant="ghost" onClick={() => client.auth.signOut({ scope: 'local' })}>Sign out</Button>
+              </>
+            ) : (
+              <form onSubmit={signIn}>
+                <Stack gap="md">
+                  {error && <Alert tone="danger">{error}</Alert>}
+                  <Field>
+                    <Label htmlFor="email">Email</Label>
+                    <Input id="email" autoComplete="email" onChange={(event) => setEmail(event.target.value)} type="email" value={email} required />
+                  </Field>
+                  <Field>
+                    <Label htmlFor="password">Password</Label>
+                    <Input id="password" autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} type="password" value={password} required />
+                  </Field>
+                  <Button disabled={working} type="submit">{working ? 'Signing in…' : 'Sign in'}</Button>
+                </Stack>
+              </form>
+            )}
+          </Stack>
         </PanelBody>
       </Panel>
-      <NoticeToast message={notice} onDismiss={dismissNotice} />
     </AppShell>
   )
 }
